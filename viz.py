@@ -54,7 +54,7 @@ def action_map(ax, ev, title=None, direction=None):
         ax.add_patch(FancyArrowPatch((r.x, r.y), (r.end_x, r.end_y), arrowstyle="-|>", mutation_scale=9,
                                      color=color, lw=1.4, ls=ls, zorder=5))
     for r in ev[ev.event == "Pass"].itertuples():
-        arrow(r, "#22c55e" if r.success == True else "#ef4444")
+        arrow(r, "#22c55e" if r.success == True else "#ef4444", ":" if getattr(r, "aerial", False) == True else "-")
     for r in ev[ev.event == "Carry"].itertuples():
         arrow(r, "#facc15", "--")
     t = ev[ev.event == "Touch"]
@@ -66,12 +66,17 @@ def action_map(ax, ev, title=None, direction=None):
     ax.scatter(w.x, w.y, s=55, marker="^", c="#06b6d4", edgecolors="white", lw=.5, zorder=7)
     p = ev[ev.event == "Pressure"]
     ax.scatter(p.x, p.y, s=30, marker="x", c="#f472b6", lw=1.5, zorder=6)
+    sh = ev[ev.event == "Shot"]
+    for r in sh.itertuples():
+        ax.plot([r.x, r.end_x], [r.y, r.end_y], color="white", lw=1, ls=":", zorder=6)
+    ax.scatter(sh.x, sh.y, s=80 + 900 * sh.xg.fillna(0) if "xg" in sh else 80, c="#f8fafc", marker="o",
+               edgecolors="#ef4444", lw=2, zorder=8)
     lo = ev[ev.event == "Lost the ball"]
     ax.scatter(lo.x, lo.y, s=40, marker="X", c="#ef4444", edgecolors="white", lw=.5, zorder=7)
 
 
-ACTION_LEGEND = ("⚪ touch · 🟢 pass completed · 🔴 pass lost · 🟡 carry (dashed) · 🟣★ dribble · "
-                 "🔷▲ ball won · ✖ pink: pressure · ✖ red: lost the ball")
+ACTION_LEGEND = ("⚪ touch · 🟢 pass completed · 🔴 pass lost (dotted = in the air) · 🟡 carry (dashed) · "
+                 "🟣★ dribble · 🔷▲ ball won · ✖ pink: pressure · ✖ red: lost the ball · ⭕ red ring: shot (size = xG)")
 
 
 def possession_timeline(possession, fps, team_names=None):
@@ -120,7 +125,8 @@ CARD_STATS = [("Physical", [("distance_m", "Distance (m)"), ("m_per_min", "Metre
               ("On the ball", [("touches", "Touches"), ("possession_s", "Time on ball (s)"),
                                ("carry_m", "Carried (m)"), ("dribbles_won", "Dribbles won")]),
               ("Passing", [("passes_completed", "Passes completed"), ("pass_accuracy_pct", "Pass accuracy %"),
-                           ("progressive_passes", "Progressive passes")]),
+                           ("progressive_passes", "Progressive passes"), ("aerial_passes", "Passes in the air")]),
+              ("Attacking", [("shots", "Shots"), ("xg", "xG"), ("key_passes", "Key passes"), ("crosses", "Crosses")]),
               ("Defending", [("ball_wins", "Balls won"), ("pressures", "Pressures"),
                              ("ball_losses", "Balls lost")])]
 
@@ -149,7 +155,8 @@ def scout_card(players, p, tracks, events, attack, notes, photo=None, team_names
         rows.append((grp, None, None))
         rows += [(lab, me[c], c) for c, lab in items]
     if photo is not None:      # short version under the photo
-        keep = {"distance_m", "top_speed_kmh", "touches", "passes_completed", "dribbles_won", "ball_wins"}
+        keep = {"distance_m", "top_speed_kmh", "touches", "passes_completed", "dribbles_won", "shots", "xg",
+                "ball_wins"}
         rows = [r for r in rows if r[2] in keep]
     sx.set_ylim(len(rows), 0)
     for i, (lab, val, c) in enumerate(rows):
@@ -177,3 +184,36 @@ def scout_card(players, p, tracks, events, attack, notes, photo=None, team_names
     nx.text(1, 0, "Bars: rank among all players in this clip (green = top third)", color="#64748b", fontsize=7,
             ha="right", transform=nx.transAxes)
     return fig
+
+
+def style_radar(ax, axes, color, title=None):
+    """Team playstyle on 0-100 axes (see scout.STYLE_AXES)."""
+    names = list(axes); vals = [axes[k] for k in names]
+    ang = np.linspace(0, 2 * np.pi, len(names), endpoint=False).tolist()
+    ax.set_theta_offset(np.pi / 2); ax.set_theta_direction(-1)
+    ax.plot(ang + ang[:1], vals + vals[:1], color=color, lw=2)
+    ax.fill(ang + ang[:1], vals + vals[:1], color=color, alpha=.25)
+    ax.set_xticks(ang); ax.set_xticklabels(names, fontsize=8)
+    ax.set_yticks([25, 50, 75]); ax.set_yticklabels([]); ax.set_ylim(0, 100)
+    if title: ax.set_title(title, fontsize=10, pad=14)
+
+
+SHOT_COLORS = {"On target (check video)": "#22c55e", "Saved / claimed": "#3b82f6", "Blocked": "#f59e0b",
+               "Off target": "#ef4444", "Off target / unclear": "#ef4444"}
+
+
+def shot_map(ax, events, team, color, direction):
+    """Shots (circle size = xG, colour = outcome) and crosses (arrows) for one team."""
+    pitch_ax(ax, f"{team}: shots and crosses")
+    if direction: attack_arrow(ax, direction)
+    e = events[events.team == team]
+    for r in e[(e.event == "Pass") & (e.cross == True)].itertuples():
+        ax.add_patch(FancyArrowPatch((r.x, r.y), (r.end_x, r.end_y), arrowstyle="-|>", mutation_scale=9,
+                                     color="#facc15" if r.success else "#9ca3af", lw=1.3, ls="--", zorder=4))
+    s = e[e.event == "Shot"]
+    for r in s.itertuples():
+        ax.plot([r.x, r.end_x], [r.y, r.end_y], color="white", lw=.8, alpha=.6, zorder=4)
+    ax.scatter(s.x, s.y, s=80 + 900 * s.xg.fillna(0), c=[SHOT_COLORS.get(o, "#9ca3af") for o in s.outcome],
+               edgecolors="white", lw=1, zorder=5)
+    if not len(s) and not e.cross.fillna(False).any():
+        ax.text(L / 2, W / 2, "No shots or crosses detected", color="white", ha="center", fontsize=9, zorder=6)

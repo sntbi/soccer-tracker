@@ -141,6 +141,9 @@ R["players"].to_csv(f"{a.out}/player_stats.csv", index=False)
 R["events"].to_csv(f"{a.out}/events.csv", index=False)
 R["teams"].to_csv(f"{a.out}/team_stats.csv", index=False)
 R["possession"].to_csv(f"{a.out}/possession.csv", index=False)
+R["sequences"].to_csv(f"{a.out}/sequences.csv", index=False)
+json.dump({k: {**v, "tags": [list(t) for t in v["tags"]]} for k, v in R["style"].items()},
+          open(f"{a.out}/playstyle.json", "w"), indent=1, default=float)
 json.dump({"fps": FPS, "attack": R["attack"]}, open(f"{a.out}/meta.json", "w"))
 print(R["teams"].to_string()); print(R["players"].to_string())
 
