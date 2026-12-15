@@ -1,0 +1,7 @@
+__pycache__/
+*.pt
+*.mp4
+venv/
+out/
+detections.json
+calib_check.jpg
