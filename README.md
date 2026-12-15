@@ -56,6 +56,7 @@ Measured on 2 CPU cores: ~0.5 s per frame, so a 10 s clip at 25 fps takes about 
 
 ```bash
 pip install -r requirements.txt
+python -m pytest tests -q                               # event logic on a synthetic attack (needs pytest)
 python calibrate.py clip.mp4 landmarks.json            # -> calib.json, calib_check.jpg
 python detect.py clip.mp4 --out detections.json         # slow step
 python analyze.py clip.mp4 detections.json calib.json --out out/ \
@@ -65,6 +66,7 @@ python analyze.py clip.mp4 detections.json calib.json --out out/ \
 Outputs in `out/`: `tracks.csv` (frame, track_id, team, raw and smoothed x/y in metres, speed),
 `player_stats.csv` (physical + possession + passing + dribbling + defending per player), `events.csv`,
 `team_stats.csv`, `possession.csv` (who had the ball each frame), `roster.csv`, `ball.csv`,
+`sequences.csv` (each possession: how it started, passes, metres gained, counter-attack or not), `playstyle.json`,
 `heatmaps/player_<id>.png`, `heatmaps/teams.png`, `crops/<id>.jpg` (one photo per track), and `annotated.mp4`
 (team rings, a triangle over the ball carrier, a live possession bar and a minimap).
 
@@ -79,6 +81,17 @@ Runs on `tracks.csv` + `ball.csv` in well under a second, so the app recomputes 
   control between players within 3 m = lost the ball + tackle / duel won.
 - **Carry** ≥ 3 m with the ball; **progressive** = ≥ 10 m toward the opponent goal; **dribble** = an opponent within 2 m
   during a carry, won if the ball isn't lost within 1 s; **pressure** = within 3 m of the opposing ball carrier for 3+ frames.
+- **Pass in the air**: the ball's projected pitch path bulges 4 m+ toward the far touchline off the straight
+  kicker→receiver line (a high ball is projected further from the camera), or a 30 m+ pass the detector mostly loses.
+  **Long ball** ≥ 30 m, **switch** ≥ 25 m across, **cross** = from a wide area of the final third into the box.
+- **Shot**: kicked within 35 m of goal, the ball heads for the goal at 10 m/s+ (or the opposing keeper gets it next
+  from a central position), and no teammate receives it. Outcome: saved / claimed, blocked, on target (check the
+  video; goals aren't confirmed) or off target. **xG** is a rough distance + angle model. **Key pass** = the pass before a shot.
+- **Playstyle** (`playstyle.json`): possession sequences give passes per move, speed toward goal and
+  **counter-attacks** (won in own half, final third within 12 s); plus long-ball and aerial share, crosses, shot
+  distance, pressures per minute, balls won high, defensive-line height, width and favoured side. These become
+  0–100 style axes (radar) and plain-language tags such as "Counter-attacking" or "Shoots from distance".
+  A 10–30 s clip only hints at a style; a full half is needed for a real profile.
 - **Sprint** = above 25 km/h for 1 s; **high-speed running** = metres above 19.8 km/h.
 - Goalkeepers are guessed from the third colour cluster (tracks that stay near a goal); referees are left out.
 - Attacking direction is guessed from where each team stands, and can be flipped in the app.
@@ -90,7 +103,8 @@ Runs on `tracks.csv` + `ball.csv` in well under a second, so the app recomputes 
 - The two biggest colour clusters are the two teams. The third cluster is "Other" (referees, linesmen, keepers).
 - Speeds above 11 m/s are treated as tracker glitches and excluded from distance.
 - Possession and event thresholds in `scout.py` were tuned on one broadcast clip. Balls in the air aren't seen,
-  so long passes and shots are often missed, and short clips undercount passes. Shots aren't detected yet.
+  so some long passes and shots are missed, and short clips undercount passes. Shots, crosses and counter-attacks
+  are checked by `tests/test_scout.py` on a synthetic attack, because the test clip has none of them.
 
 ## Licensing of the detector
 

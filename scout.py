@@ -35,6 +35,17 @@ PROGRESSIVE = 10.0      # m toward the opponent goal (passes and carries)
 DRIBBLE_DIST = 2.0      # m: an opponent this close while you carry the ball = you take him on
 PRESS_DIST = 3.0        # m from the opposing ball carrier = pressure
 SPRINT_KMH, SPRINT_MIN_S, HSR_KMH = 25.0, 1.0, 19.8
+MAX_AIR_GAP = 6.0       # s: a ball that is mostly out of sight (high in the air) can take longer to arrive
+AIR_DEV = 4.0           # GUESS m: a ball in the air projects off the straight kicker->receiver line on the pitch
+AIR_UNSEEN = 0.6        # GUESS: ball invisible for >60% of a 30 m+ pass = in the air (the detector loses high balls)
+LONG_BALL = 30.0        # m
+SWITCH_DY = 25.0        # m across the pitch = switch of play
+SHOT_RANGE = 35.0       # m from goal: further than this it's a clearance or a long ball, not a shot
+SHOT_SPEED = 10.0       # GUESS m/s toward goal right after the kick
+SHOT_WIDTH = 12.0       # GUESS m either side of the goal centre that the ball's line must cross (goal is 7.32 m)
+BOX_X, BOX_HALF = 16.5, 20.16
+GOAL_HALF = 3.66
+COUNTER_SECS, COUNTER_X = 12.0, 70.0   # won in own half and in the final third (70 m from own goal) within 12 s
 
 
 # ------------------------------------------------------------------------------------------- roster
@@ -84,6 +95,7 @@ def apply_roster(tracks, roster):
 # ------------------------------------------------------------------------------------------- ball + control
 def ball_track(ball, n_frames):
     """Ball per frame with short gaps linearly interpolated. Columns: frame, px, py (image), x, y (pitch), seen."""
+    ball = ball[ball.x.between(-10, L + 10) & ball.y.between(-12, W + 10)]   # drop detections in the crowd / ads
     b = ball.drop_duplicates("frame").set_index("frame").reindex(range(n_frames))
     b["seen"] = b.px.notna()
     gap = b.px.isna().astype(int).groupby(b.px.notna().cumsum()).transform("sum")
@@ -186,7 +198,66 @@ def compute(tracks, ball, fps, roster=None, attack=None, team_names=None):
     near["d"] = np.hypot(near.sx - near.cx, near.sy - near.cy)
     near = near.groupby(["frame", "carrier", "player"], as_index=False).d.min()
 
+    # ---------------------------------------------------------------- ball flight between two touches
+    seen_b = b[b.seen].set_index("frame")[["x", "y"]]
+
+    def flight(f0, f1):
+        """Ball between frame f0 (kick) and f1 (next touch): share of frames it was invisible, the seen points,
+        and how far it strayed from the straight line on the pitch (a lofted ball projects off that line)."""
+        pts = seen_b.loc[f0 + 1:f1 - 1]
+        n = max(f1 - f0 - 1, 1)
+        return {"pts": pts, "unseen": 1 - len(pts) / n, "dev": 0.0, "f0": f0, "f1": f1}
+
+    def deviation(fl, x1, y1, x2, y2):
+        """How far the seen ball points sit off the straight kicker->receiver line, on the side away from the
+        camera. A ball in the air is projected along the camera ray onto the grass, which pushes it toward the
+        far touchline (smaller y) by metres; a ground pass stays on the line. Returns the typical push in m.
+        (Passes straight toward/away from the camera can't be judged this way: their push lies along the line.)"""
+        p = fl["pts"]
+        if len(p) < 3: return 0.0
+        d = np.array([x2 - x1, y2 - y1]); nrm = float(np.hypot(*d))
+        if nrm < 1: return 0.0
+        n = np.array([-d[1], d[0]]) / nrm
+        if n[1] > 0: n = -n                      # normal pointing toward the far side
+        u = ((p.x - x1) * d[0] + (p.y - y1) * d[1]) / nrm ** 2
+        push = ((p.x - x1) * n[0] + (p.y - y1) * n[1])[(u > .1) & (u < .9)]
+        return float(np.percentile(push, 70)) if len(push) >= 3 else 0.0
+
+    def shot_check(s, x1, y1, o, fl, nxt, gap):
+        """A shot: kicked within SHOT_RANGE of the goal, the ball heads for the goal fast, and no teammate
+        receives it. Outcome from who touches it next or where the ball was last seen."""
+        gx = L if o > 0 else 0.0
+        dist = float(np.hypot(gx - x1, 34 - y1))
+        if dist > SHOT_RANGE or (x1 - gx) * o > 0: return None
+        if nxt is not None and nxt.team == s.team and gap <= MAX_PASS_GAP: return None
+        p = fl["pts"].loc[:fl["f0"] + int(1.2 * fps)]
+        heading = False; ex, ey = gx, 34.0
+        if len(p) >= 2:
+            dt = (p.index[-1] - fl["f0"]) / fps
+            vx, vy = (p.x.iloc[-1] - x1) / dt, (p.y.iloc[-1] - y1) / dt
+            if vx * o >= SHOT_SPEED * 0.7 and np.hypot(vx, vy) >= SHOT_SPEED:
+                ey = y1 + vy * (gx - x1) / vx
+                heading = abs(ey - 34) <= SHOT_WIDTH
+        gk_next = (nxt is not None and nxt.team != s.team and gap <= MAX_PASS_GAP
+                   and role_of.get(nxt.player) == "Goalkeeper")
+        wide = abs(y1 - 34) > BOX_HALF
+        if not heading and not (gk_next and not wide and dist <= 25):
+            return None
+        allp = fl["pts"]
+        past = allp[(allp.x - gx) * o > 0]
+        if gk_next: outcome = "Saved / claimed"
+        elif nxt is not None and nxt.team != s.team and gap <= 1.0: outcome = "Blocked"
+        elif len(past) and (np.abs(past.y - 34) <= GOAL_HALF + .5).any(): outcome = "On target (check video)"
+        elif len(past): outcome = "Off target"
+        elif heading and abs(ey - 34) <= GOAL_HALF: outcome = "On target (check video)"
+        else: outcome = "Off target / unclear"
+        if gk_next:
+            ex, ey = where(nxt.player, nxt.start)
+        return {"dist": round(dist, 1), "outcome": outcome, "xg": xg(x1, y1, o), "end_x": ex, "end_y": ey,
+                "outside_box": bool(abs(gx - x1) > BOX_X or abs(y1 - 34) > BOX_HALF)}
+
     # ---------------------------------------------------------------- events
+    role_of = t.drop_duplicates("player").set_index("player").role.to_dict()
     ev = []
     def add(f, kind, s, **kw):
         ev.append({"frame": int(f), "time_s": round(f / fps, 2), "team": s.team, "player": s.player,
@@ -207,22 +278,39 @@ def compute(tracks, ball, fps, roster=None, attack=None, team_names=None):
         if dist >= CARRY_MIN - 1 and len(opp) and opp.d.min() < DRIBBLE_DIST:
             o = opp.loc[opp.d.idxmin()]
             add(o.frame, "Dribble", s, x=x0, y=y0, end_x=x1, end_y=y1, other=o.player, success=not lost_quickly)
+        o = att.get(s.team, 1)
+        gap = (nxt.start - s.end) / fps if nxt is not None else None
+        fl = flight(s.end, nxt.start if nxt is not None else s.end + int(2.5 * fps))
+        shot = shot_check(s, x1, y1, o, fl, nxt, gap)
+        if shot:
+            add(s.end, "Shot", s, x=x1, y=y1, end_x=shot["end_x"], end_y=shot["end_y"], length_m=shot["dist"],
+                outcome=shot["outcome"], xg=shot["xg"], outside_box=shot["outside_box"],
+                success=shot["outcome"].startswith("On target"))
+            if nxt is not None and nxt.team != s.team and shot["outcome"] in ("Saved / claimed", "Blocked"):
+                nx, ny = where(nxt.player, nxt.start)
+                add(nxt.start, "Save" if shot["outcome"] == "Saved / claimed" else "Block", nxt, x=nx, y=ny,
+                    other=s.player)
+            continue
         if nxt is None:
             continue
-        gap = (nxt.start - s.end) / fps
         nx, ny = where(nxt.player, nxt.start)
-        length = float(np.hypot(nx - x1, ny - y1)); pfwd = (nx - x1) * att.get(s.team, 1)
-        if nxt.team == s.team and nxt.player != s.player and gap <= MAX_PASS_GAP:
+        length = float(np.hypot(nx - x1, ny - y1)); pfwd = (nx - x1) * o
+        fl["dev"] = deviation(fl, x1, y1, nx, ny)
+        aerial = bool(length >= 15 and (fl["dev"] > AIR_DEV or (fl["unseen"] > AIR_UNSEEN and length >= LONG_BALL)))
+        max_gap = MAX_AIR_GAP if fl["unseen"] > AIR_UNSEEN else MAX_PASS_GAP
+        kind = dict(aerial=aerial, long_ball=length >= LONG_BALL, switch=abs(ny - y1) >= SWITCH_DY,
+                    cross=is_cross(x1, y1, nx, ny, o), pass_type=pass_type(aerial, length, x1, y1, nx, ny, o))
+        if nxt.team == s.team and nxt.player != s.player and gap <= max_gap:
             add(s.end, "Pass", s, x=x1, y=y1, end_x=nx, end_y=ny, other=nxt.player, success=True,
-                length_m=length, forward_m=pfwd, progressive=pfwd >= PROGRESSIVE)
-        elif nxt.team != s.team and gap <= MAX_PASS_GAP:
+                length_m=length, forward_m=pfwd, progressive=pfwd >= PROGRESSIVE, **kind)
+        elif nxt.team != s.team and gap <= max_gap:
             duel = gap <= DUEL_GAP and length <= DUEL_DIST
             if duel:
                 add(s.end, "Lost the ball", s, x=x1, y=y1, other=nxt.player)
                 add(nxt.start, "Tackle / duel won", nxt, x=nx, y=ny, other=s.player)
             else:
                 add(s.end, "Pass", s, x=x1, y=y1, end_x=nx, end_y=ny, other=nxt.player, success=False,
-                    length_m=length, forward_m=pfwd, progressive=False)
+                    length_m=length, forward_m=pfwd, progressive=False, **kind)
                 add(nxt.start, "Interception", nxt, x=nx, y=ny, other=s.player)
 
     # pressures: an opponent within PRESS_DIST of the ball carrier for at least 3 frames in a row
@@ -235,21 +323,206 @@ def compute(tracks, ball, fps, roster=None, attack=None, team_names=None):
         ev.append({"frame": int(r.frame), "time_s": round(r.frame / fps, 2), "team": team_of[r.player],
                    "player": r.player, "event": "Pressure", "x": x, "y": y, "other": r.carrier})
 
-    cols = ["frame", "time_s", "team", "player", "event", "other", "success", "length_m", "forward_m",
-            "progressive", "seconds", "x", "y", "end_x", "end_y"]
+    cols = ["frame", "time_s", "team", "player", "event", "other", "success", "pass_type", "outcome", "length_m",
+            "forward_m", "progressive", "aerial", "long_ball", "cross", "switch", "key_pass", "xg", "outside_box",
+            "seconds", "x", "y", "end_x", "end_y"]
+    # key pass = the last completed pass to the shooter before the shot
+    for i, e in enumerate(ev):
+        if e["event"] != "Shot": continue
+        prev = [p for p in ev if p["event"] == "Pass" and p.get("success") and p.get("other") == e["player"]
+                and 0 <= e["frame"] - p["frame"] <= 10 * fps]
+        if prev: max(prev, key=lambda p: p["frame"])["key_pass"] = True
     events = pd.DataFrame(ev).reindex(columns=cols).sort_values(["frame", "event"]).reset_index(drop=True)
-    for c in ["length_m", "forward_m", "seconds", "x", "y", "end_x", "end_y"]:
+    for c in ["length_m", "forward_m", "seconds", "x", "y", "end_x", "end_y", "xg"]:
         events[c] = events[c].astype(float).round(2)
+    for c in ["aerial", "long_ball", "cross", "switch", "key_pass", "outside_box"]:
+        events[c] = events[c].fillna(False).astype(bool)
+
+    seqs = sequences(spells, events, possession, t, att, fps)
 
     players = player_stats(t, events, fps)
     teams = team_stats(players, possession, events)
+    style = playstyle(t, possession, events, seqs, teams, att, fps)
     if team_names:
         rn = lambda s: s.replace(team_names) if hasattr(s, "replace") else s
-        for df in (t, events, players, possession, spells): df["team"] = rn(df["team"])
+        for df in (t, events, players, possession, spells, seqs): df["team"] = rn(df["team"])
         teams["team"] = rn(teams["team"])
+        style = {team_names.get(k, k): v for k, v in style.items()}
         att = {team_names.get(k, k): v for k, v in att.items()}
     return {"tracks": t, "ball": b, "possession": possession, "spells": spells, "events": events,
-            "players": players, "teams": teams, "attack": att}
+            "players": players, "teams": teams, "attack": att, "sequences": seqs, "style": style}
+
+
+# ------------------------------------------------------------------------------------------- pass / shot helpers
+def oriented(x, o):
+    """Metres from the team's own goal line (attacking direction o)."""
+    return x if o > 0 else L - x
+
+
+def in_box(x, y, o):
+    return oriented(x, o) >= L - BOX_X and abs(y - 34) <= BOX_HALF
+
+
+def is_cross(x1, y1, x2, y2, o):
+    """From a wide area in the final third into the penalty box."""
+    return bool(oriented(x1, o) >= L - 35 and abs(y1 - 34) > BOX_HALF - 4 and in_box(x2, y2, o))
+
+
+def pass_type(aerial, length, x1, y1, x2, y2, o):
+    parts = ["Aerial" if aerial else "Ground"]
+    if length >= LONG_BALL: parts.append("long ball")
+    if abs(y2 - y1) >= SWITCH_DY: parts.append("switch")
+    if is_cross(x1, y1, x2, y2, o): parts.append("cross")
+    return ", ".join(parts)
+
+
+def xg(x, y, o):
+    """Rough expected-goals from distance and the angle the goal mouth makes. GUESS: a 3-point logistic fit to
+    typical public values (penalty spot open play ~0.30, 25 m central ~0.04, 5 m central ~0.6). No headers,
+    body part, defenders or keeper position, so use it to compare chances, not as a precise number."""
+    gx = L if o > 0 else 0.0
+    dx, dy = abs(gx - x), y - 34
+    dist = float(np.hypot(dx, dy))
+    ang = abs(np.arctan2(GOAL_HALF * 2 * dx, dx ** 2 + dy ** 2 - GOAL_HALF ** 2))
+    return round(float(1 / (1 + np.exp(-(0.51 + 0.52 * ang - 0.154 * dist)))), 2)
+
+
+# ------------------------------------------------------------------------------------------- sequences + style
+def sequences(spells, events, possession, t, att, fps):
+    """Possession sequences: unbroken runs of touches by one team. How each started, how far and fast it went."""
+    if not len(spells):
+        return pd.DataFrame(columns=["team", "start_s", "end_s", "seconds", "passes", "start_x", "max_x",
+                                     "progress_m", "speed_mps", "started_by", "shot", "counter"])
+    pos = t.groupby(["player", "frame"])[["sx", "sy"]].mean()
+    def x_at(p, f):
+        g = pos.loc[p]; return float(g.sx.iloc[g.index.get_indexer([f], method="nearest")[0]])
+    rows, cur = [], None
+    seen = possession.ball_seen.to_numpy()
+    for s in spells.itertuples():
+        gap_break = cur is not None and (~seen[cur["end"]:s.start]).sum() > NO_BALL_RESET * fps
+        if cur is None or gap_break or cur["team"] != s.team:
+            won = cur is not None and cur["team"] != s.team and not gap_break
+            if cur: rows.append(cur)
+            cur = {"team": s.team, "start": s.start, "end": s.end, "xs": [], "times": [],
+                   "started_by": "Won the ball" if won else "Restart / unclear"}
+        cur["end"] = s.end
+        o = att.get(s.team, 1)
+        cur["xs"] += [oriented(x_at(s.player, s.start), o), oriented(x_at(s.player, s.end), o)]
+        cur["times"].append(s.end)
+    if cur: rows.append(cur)
+    out = []
+    for r in rows:
+        e = events[(events.team == r["team"]) & events.frame.between(r["start"], r["end"] + int(2.5 * fps))]
+        xs = r["xs"]; secs = (r["end"] - r["start"]) / fps
+        reach = next((tt for x_, tt in zip(xs[1::2], r["times"]) if x_ >= COUNTER_X), None)
+        counter = (r["started_by"] == "Won the ball" and xs[0] < L / 2 and reach is not None
+                   and (reach - r["start"]) / fps <= COUNTER_SECS)
+        out.append({"team": r["team"], "start_s": round(r["start"] / fps, 1), "end_s": round(r["end"] / fps, 1),
+                    "seconds": round(secs, 1),
+                    "passes": int(((e.event == "Pass") & (e.success == True)).sum()),
+                    "start_x": round(xs[0], 1), "max_x": round(max(xs), 1), "progress_m": round(max(xs) - xs[0], 1),
+                    "speed_mps": round((max(xs) - xs[0]) / secs, 2) if secs > 0.5 else np.nan,
+                    "started_by": r["started_by"], "shot": bool((e.event == "Shot").any()), "counter": bool(counter)})
+    return pd.DataFrame(out)
+
+
+STYLE_AXES = ["Possession", "Patience", "Directness", "Pressing", "Width", "Counter threat",
+              "Long-range shooting", "Defensive line"]
+
+
+def _scale(v, lo, hi):
+    return float(np.clip((v - lo) / (hi - lo) * 100, 0, 100)) if v == v else 0.0
+
+
+def playstyle(t, possession, events, seqs, teams, att, fps):
+    """A scout's summary of how each team plays: numbers, 0-100 style axes and plain-language tags.
+    Thresholds are GUESSes for amateur/semi-pro football; a short clip only gives a hint."""
+    out = {}
+    other = dict(zip(TEAMS, TEAMS[::-1]))
+    poss_t = possession.team.to_numpy()
+    for tm in TEAMS:
+        o = att.get(tm, 1)
+        e = events[events.team == tm]; sq = seqs[seqs.team == tm] if len(seqs) else seqs
+        passes = e[e.event == "Pass"]; shots = e[e.event == "Shot"]
+        touches = e[(e.event == "Touch")]
+        tt = t[(t.team == tm) & (t.role == "Player")]
+        out_frames = set(np.where(poss_t == other[tm])[0]); in_frames = set(np.where(poss_t == tm)[0])
+        # defensive line: mean of the 4 deepest visible outfield players when the opponent has the ball
+        d = tt[tt.frame.isin(out_frames)].assign(ox=lambda g: oriented(g.sx, o))
+        line = d.groupby("frame").ox.apply(lambda s: s.nsmallest(4).mean() if len(s) >= 4 else np.nan).mean()
+        w = tt[tt.frame.isin(in_frames)].groupby("frame").sy.apply(
+            lambda s: s.quantile(.9) - s.quantile(.1) if len(s) >= 5 else np.nan).mean()
+        # where the attacks go: touches in the attacking two-thirds, by channel from the team's own viewpoint
+        att_t = touches[oriented(touches.x, o) >= L / 3]
+        left = (att_t.y < W / 3) if o > 0 else (att_t.y > 2 * W / 3)
+        right = (att_t.y > 2 * W / 3) if o > 0 else (att_t.y < W / 3)
+        n_att = max(len(att_t), 1)
+        mins_out = len(out_frames) / fps / 60
+        wins = e[e.event.isin(["Tackle / duel won", "Interception"])]
+        m = {
+            "possession_pct": float(teams.set_index("team").possession_pct.get(tm, np.nan)),
+            "sequences": len(sq),
+            "passes_per_sequence": round(float(sq.passes.mean()), 1) if len(sq) else np.nan,
+            "longest_sequence_passes": int(sq.passes.max()) if len(sq) else 0,
+            "avg_sequence_s": round(float(sq.seconds.mean()), 1) if len(sq) else np.nan,
+            "forward_speed_mps": round(float(sq.speed_mps.mean()), 2) if len(sq) and sq.speed_mps.notna().any() else np.nan,
+            "long_ball_pct": round(100 * passes.long_ball.mean()) if len(passes) else np.nan,
+            "aerial_pass_pct": round(100 * passes.aerial.mean()) if len(passes) else np.nan,
+            "crosses": int(passes.cross.sum()), "switches": int(passes.switch.sum()),
+            "counter_attacks": int(sq.counter.sum()) if len(sq) else 0,
+            "shots": len(shots), "shots_outside_box": int(shots.outside_box.sum()),
+            "xg": round(float(shots.xg.sum()), 2),
+            "pressures_per_min": round(int((e.event == "Pressure").sum()) / mins_out, 1) if mins_out > 0.05 else np.nan,
+            "ball_wins_opp_half": int((oriented(wins.x, o) > L / 2).sum()),
+            "def_line_m": round(float(line), 1) if line == line else np.nan,
+            "width_m": round(float(w), 1) if w == w else np.nan,
+            "attacks_left_pct": round(100 * left.sum() / n_att), "attacks_right_pct": round(100 * right.sum() / n_att),
+            "attacks_centre_pct": round(100 * (n_att - left.sum() - right.sum()) / n_att) if len(att_t) else 0,
+            "seconds_of_data": round(len(possession) / fps),
+        }
+        outside_share = m["shots_outside_box"] / m["shots"] if m["shots"] else np.nan
+        axes = {"Possession": _scale(m["possession_pct"], 30, 70),
+                "Patience": _scale(m["passes_per_sequence"], 0, 6),
+                "Directness": (_scale(m["long_ball_pct"], 0, 40) + _scale(m["forward_speed_mps"], 0, 4)) / 2,
+                "Pressing": _scale(m["pressures_per_min"], 0, 15),
+                "Width": _scale(m["width_m"], 25, 50),
+                "Counter threat": _scale(m["counter_attacks"] / max(len(sq), 1), 0, 0.3),
+                "Long-range shooting": _scale(outside_share, 0, 1),
+                "Defensive line": _scale(m["def_line_m"], 20, 45)}
+        tags = []
+        def tag(cond, name, why):
+            if cond: tags.append((name, why))
+        tag(m["possession_pct"] >= 55 and (m["passes_per_sequence"] or 0) >= 3, "Patient possession",
+            f"{m['possession_pct']:.0f}% of the ball, {m['passes_per_sequence']} passes per move")
+        tag((m["long_ball_pct"] or 0) >= 30 or (m["forward_speed_mps"] or 0) >= 3, "Direct play",
+            f"{m['long_ball_pct']}% of passes are long balls; possessions move toward goal at "
+            f"{m['forward_speed_mps']} m/s")
+        tag(m["counter_attacks"] >= 1, "Counter-attacking",
+            f"{m['counter_attacks']} time(s) won the ball in its own half and reached the final third within "
+            f"{COUNTER_SECS:.0f} s")
+        tag(m["shots"] >= 2 and outside_share >= 0.5, "Shoots from distance",
+            f"{m['shots_outside_box']} of {m['shots']} shots from outside the box")
+        tag(m["shots"] >= 2 and outside_share < 0.5, "Works the ball into the box",
+            f"{m['shots'] - m['shots_outside_box']} of {m['shots']} shots from inside the box")
+        tag(m["crosses"] >= 2 or (m["attacks_left_pct"] + m["attacks_right_pct"] >= 60 and len(att_t) >= 6),
+            "Wing play", (f"{m['crosses']} crosses; " if m["crosses"] else "")
+            + f"{m['attacks_left_pct'] + m['attacks_right_pct']}% of attacking touches on the flanks")
+        tag(m["attacks_centre_pct"] >= 55 and len(att_t) >= 6, "Plays through the middle",
+            f"{m['attacks_centre_pct']}% of attacking touches in the central channel")
+        tag((m["aerial_pass_pct"] or 0) >= 35, "Plays in the air", f"{m['aerial_pass_pct']}% of passes in the air")
+        tag((m["pressures_per_min"] or 0) >= 10 or m["ball_wins_opp_half"] >= 2, "High press",
+            f"{m['pressures_per_min']} pressures per minute without the ball, {m['ball_wins_opp_half']} balls won "
+            "in the opponent's half")
+        tag((m["def_line_m"] or 99) < 25 and m["possession_pct"] < 50, "Low block",
+            f"back line on average {m['def_line_m']} m from its own goal when defending")
+        tag((m["def_line_m"] or 0) >= 40, "High defensive line",
+            f"back line on average {m['def_line_m']} m from its own goal when defending")
+        side = max([("left", m["attacks_left_pct"]), ("right", m["attacks_right_pct"])], key=lambda z: z[1])
+        tag(side[1] >= 45 and len(att_t) >= 6, f"Favours the {side[0]} side",
+            f"{side[1]}% of attacking touches down the {side[0]}")
+        conf = "low" if m["seconds_of_data"] < 300 else "medium" if m["seconds_of_data"] < 1800 else "good"
+        out[tm] = {"metrics": m, "axes": axes, "tags": tags, "confidence": conf}
+    return out
 
 
 # ------------------------------------------------------------------------------------------- stats
@@ -298,6 +571,11 @@ def player_stats(t, events, fps):
             "ball_wins": int(e.event.isin(["Tackle / duel won", "Interception"]).sum()),
             "interceptions": int((e.event == "Interception").sum()),
             "tackles_won": int((e.event == "Tackle / duel won").sum()),
+            "shots": len(e[e.event == "Shot"]), "shots_outside_box": int(e[e.event == "Shot"].outside_box.sum()),
+            "xg": round(float(e[e.event == "Shot"].xg.sum()), 2),
+            "key_passes": int(passes.key_pass.sum()), "aerial_passes": int(passes.aerial.sum()),
+            "long_balls": int(passes.long_ball.sum()), "crosses": int(passes.cross.sum()),
+            "saves": int((e.event == "Save").sum()), "blocks": int((e.event == "Block").sum()),
             "ball_losses": int(((e.event == "Lost the ball") | ((e.event == "Pass") & (e.success == False))).sum()),
             "pressures": int((e.event == "Pressure").sum()),
             "avg_x": round(g.sx.mean(), 1), "avg_y": round(g.sy.mean(), 1),
@@ -319,6 +597,9 @@ def team_stats(players, possession, events):
                      "passes": len(passes), "passes_completed": int((passes.success == True).sum()),
                      "pass_accuracy_pct": round(100 * (passes.success == True).mean()) if len(passes) else np.nan,
                      "progressive_passes": int(p.progressive_passes.sum()),
+                     "aerial_passes": int(p.aerial_passes.sum()), "long_balls": int(p.long_balls.sum()),
+                     "crosses": int(p.crosses.sum()), "shots": int(p.shots.sum()),
+                     "shots_outside_box": int(p.shots_outside_box.sum()), "xg": round(float(p.xg.sum()), 2),
                      "carries": int(p.carries.sum()), "dribbles": int(p.dribbles.sum()),
                      "dribbles_won": int(p.dribbles_won.sum()),
                      "ball_wins": int(p.ball_wins.sum()), "ball_losses": int(p.ball_losses.sum()),
@@ -333,7 +614,8 @@ NICE = {"distance_m": "distance covered", "top_speed_kmh": "top speed", "sprints
         "touches": "touches", "possession_s": "time on the ball", "passes_completed": "completed passes",
         "progressive_passes": "progressive passes", "carry_m": "metres carried with the ball",
         "dribbles_won": "successful dribbles", "ball_wins": "balls won", "pressures": "pressures on the ball",
-        "high_speed_m": "high-speed running"}
+        "high_speed_m": "high-speed running", "shots": "shots", "xg": "expected goals (xG)",
+        "key_passes": "key passes", "crosses": "crosses"}
 
 
 def percentiles(players, p, cols=NICE):
@@ -351,13 +633,23 @@ def scouting_notes(players, p):
     pc = percentiles(players, p)
     notes = []
     team_pool = pool[pool.team == me.team]
+    leads = []
     for c, label in NICE.items():
         top2 = team_pool[c].nlargest(2).tolist()
         if c in pc and me[c] > 0 and len(team_pool) > 3 and me[c] == top2[0] and (len(top2) < 2 or top2[1] < me[c]):
-            notes.append(f"Most {label} in {me.team}.")
+            leads.append(label)
+    if leads:
+        more = f" (and {len(leads) - 3} more)" if len(leads) > 3 else ""
+        notes.append(f"Leads {me.team} in {', '.join(leads[:3])}{more}.")
     if me.touches >= 3 and me.pass_accuracy_pct == me.pass_accuracy_pct:
         notes.append(f"Completed {me.passes_completed} of {me.passes} passes ({me.pass_accuracy_pct:.0f}%), "
                      f"{me.progressive_passes} of them progressive.")
+    if me.shots:
+        notes.append(f"{me.shots} shot(s) worth {me.xg:.2f} xG, {me.shots_outside_box} from outside the box.")
+    if me.key_passes:
+        notes.append(f"Set up {me.key_passes} shot(s) with a key pass.")
+    if me.aerial_passes or me.long_balls:
+        notes.append(f"{me.aerial_passes} pass(es) in the air, {me.long_balls} long ball(s) (30 m+).")
     if me.dribbles:
         notes.append(f"Took on an opponent {me.dribbles} time(s), kept the ball {me.dribbles_won}.")
     if me.ball_wins:

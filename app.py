@@ -252,7 +252,27 @@ GLOSSARY = {
     "Pressure": "Closed down the opposing ball carrier to within 3 m.",
     "High-speed running": "Metres covered above 19.8 km/h.",
     "Sprint": "A run above 25 km/h lasting at least 1 second.",
+    "Pass in the air": "A lofted ball. Seen as the ball drifting off the straight line toward the far touchline "
+                       "(a high ball is projected further away on the pitch), or a 30 m+ ball that the camera loses.",
+    "Long ball": "A pass of 30 m or more.",
+    "Cross": "A pass from a wide area of the final third into the penalty box.",
+    "Switch of play": "A pass that moves the ball 25 m or more across the pitch.",
+    "Shot": "Kicked within 35 m of goal with the ball heading for the goal fast, and no teammate receives it. "
+            "Outcome: saved / claimed by the keeper, blocked, on target (check the video: goals aren't confirmed) "
+            "or off target.",
+    "xG (expected goals)": "Chance quality from 0 to 1, from the shot's distance and angle only (a penalty-spot "
+                           "shot is about 0.3). Rough: it doesn't know about headers or defenders.",
+    "Key pass": "The pass right before a teammate's shot.",
+    "Counter-attack": "Won the ball in its own half and reached the final third (70 m from its own goal) within 12 s.",
+    "Possession sequence": "An unbroken run of touches by one team.",
+    "Defensive line": "Average distance from its own goal of the team's 4 deepest outfield players when the other "
+                      "team has the ball. Needs most players in view, so it's most reliable from a wide camera.",
 }
+STYLE_HELP = {
+    "Possession": "Share of the ball", "Patience": "Passes per possession", "Directness": "Long balls and how fast "
+    "the ball goes forward", "Pressing": "Pressures per minute without the ball", "Width": "How wide the team "
+    "spreads with the ball", "Counter threat": "Counter-attacks per possession", "Long-range shooting":
+    "Share of shots from outside the box", "Defensive line": "How high the back line defends"}
 NICE_COLS = {"player": "Player", "team": "Team", "role": "Role", "ids": "Tracker IDs",
              "seconds_seen": "Seconds seen", "distance_m": "Distance (m)", "m_per_min": "m / min",
              "top_speed_kmh": "Top speed (km/h)", "high_speed_m": "High-speed (m)", "sprints": "Sprints",
@@ -262,9 +282,13 @@ NICE_COLS = {"player": "Player", "team": "Team", "role": "Role", "ids": "Tracker
              "carry_m": "Carried (m)", "progressive_carries": "Progressive carries", "dribbles": "Dribbles",
              "dribbles_won": "Dribbles won", "ball_wins": "Balls won", "interceptions": "Interceptions",
              "tackles_won": "Tackles won", "ball_losses": "Balls lost", "pressures": "Pressures",
+             "shots": "Shots", "shots_outside_box": "Shots outside box", "xg": "xG", "key_passes": "Key passes",
+             "aerial_passes": "Passes in air", "long_balls": "Long balls", "crosses": "Crosses", "saves": "Saves",
+             "blocks": "Blocks",
              "avg_x": "Avg X (m)", "avg_y": "Avg Y (m)"}
 EVENT_ICONS = {"Touch": "⚪", "Pass": "➡️", "Carry": "🏃", "Dribble": "🌀", "Tackle / duel won": "🛡️",
-               "Interception": "✂️", "Lost the ball": "❌", "Pressure": "🔥"}
+               "Interception": "✂️", "Lost the ball": "❌", "Pressure": "🔥", "Shot": "🥅", "Save": "🧤",
+               "Block": "🧱"}
 
 
 def fig_png(fig):
@@ -373,11 +397,14 @@ def report(out):
                                 "Progressive passes", "carries": "Carries", "dribbles": "Dribbles",
                                 "dribbles_won": "Dribbles won", "ball_wins": "Balls won", "ball_losses":
                                 "Balls lost", "pressures": "Pressures", "distance_m": "Distance (m)",
-                                "sprints": "Sprints", "players_seen": "Players seen"})
+                                "sprints": "Sprints", "players_seen": "Players seen", "aerial_passes":
+                                "Passes in the air", "long_balls": "Long balls", "crosses": "Crosses",
+                                "shots": "Shots", "shots_outside_box": "Shots from outside box", "xg": "xG"})
         c1, c2 = st.columns([2, 3])
         with c1:
             st.subheader("Team comparison")
-            st.dataframe(cmp.astype(str), use_container_width=True, height=530)
+            fmt = lambda v: "–" if v != v else (f"{v:g}" if isinstance(v, (int, float)) else str(v))
+            st.dataframe(cmp.map(fmt), use_container_width=True, height=700)
         with c2:
             st.subheader("Possession over time")
             st.image(fig_png(viz.possession_timeline(R["possession"], fps, tn)))
@@ -392,6 +419,60 @@ def report(out):
                     r = top.loc[top[c].idxmax()]
                     col.metric(lab, f"{r[c]:g}{unit}"); col.caption(f"**{r.player}** · {r.team}")
         import matplotlib.pyplot as plt
+        st.subheader("🧭 How each team plays")
+        S = R["style"]
+        conf = S[teams_shown[0]]["confidence"]
+        st.caption(f"A scout's summary from this clip. Confidence: **{conf}** "
+                   + ("(a few seconds of football only hint at a style: analyse a full half for a real profile)."
+                      if conf == "low" else "(more minutes make it more reliable)."))
+        cols = st.columns(2)
+        for col, tm in zip(cols, teams_shown):
+            stl = S[tm]; mm = stl["metrics"]; c_ = viz.team_color(tm, tn)
+            with col:
+                st.markdown(f"<h4 style='color:{c_};margin-bottom:0'>{tm}</h4>", unsafe_allow_html=True)
+                if stl["tags"]:
+                    st.markdown(" ".join(
+                        f"<span style='background:{c_};color:white;border-radius:12px;padding:3px 10px;"
+                        f"margin:2px;display:inline-block;font-size:.9rem'>{n}</span>" for n, _ in stl["tags"]),
+                        unsafe_allow_html=True)
+                    st.markdown("\n".join(f"- **{n}**: {w}" for n, w in stl["tags"]))
+                else:
+                    st.write("No clear style shows in this clip yet.")
+                fig = plt.figure(figsize=(4.6, 4.2))
+                viz.style_radar(fig.add_subplot(polar=True), stl["axes"], c_)
+                st.image(fig_png(fig), width=420)
+                with st.expander("Numbers behind it"):
+                    nice = {"possession_pct": "Possession %", "passes_per_sequence": "Passes per possession",
+                            "longest_sequence_passes": "Longest passing move", "avg_sequence_s":
+                            "Avg possession length (s)", "forward_speed_mps": "Speed toward goal (m/s)",
+                            "long_ball_pct": "Long balls %", "aerial_pass_pct": "Passes in the air %",
+                            "crosses": "Crosses", "switches": "Switches of play", "counter_attacks":
+                            "Counter-attacks", "shots": "Shots", "shots_outside_box": "Shots from outside box",
+                            "xg": "xG", "pressures_per_min": "Pressures / min without ball", "ball_wins_opp_half":
+                            "Balls won in opponent half", "def_line_m": "Defensive line (m from own goal)",
+                            "width_m": "Width with the ball (m)", "attacks_left_pct": "Attacks down the left %",
+                            "attacks_centre_pct": "Attacks through the centre %", "attacks_right_pct":
+                            "Attacks down the right %"}
+                    st.dataframe(pd.DataFrame({"": [nice[k] for k in nice], "Value": [
+                        "–" if mm[k] != mm[k] else str(mm[k]) for k in nice]}), hide_index=True,
+                        use_container_width=True)
+                    st.caption(" · ".join(f"**{k}**: {v}" for k, v in STYLE_HELP.items()))
+        st.subheader("🥅 Shots and crosses")
+        fig, axs = plt.subplots(1, 2, figsize=(12, 4))
+        for i, tm in enumerate(teams_shown):
+            viz.shot_map(axs[i], E, tm, viz.team_color(tm, tn), A.get(tm))
+        st.image(fig_png(fig))
+        st.caption("Circle size = xG. Colour: 🟢 on target · 🔵 saved/claimed · 🟠 blocked · 🔴 off target. "
+                   "Yellow dashed arrows = crosses.")
+        if len(R["sequences"]):
+            with st.expander("Possession sequences"):
+                sq = R["sequences"].rename(columns={"team": "Team", "start_s": "Start (s)", "end_s": "End (s)",
+                                                    "seconds": "Seconds", "passes": "Passes", "start_x":
+                                                    "Started (m from own goal)", "max_x": "Furthest (m)",
+                                                    "progress_m": "Gained (m)", "speed_mps": "m/s forward",
+                                                    "started_by": "How it started", "shot": "Ended in shot",
+                                                    "counter": "Counter-attack"})
+                st.dataframe(sq, hide_index=True, use_container_width=True)
         st.subheader("Where each team played and how it passed")
         fig, axs = plt.subplots(2, 2, figsize=(12, 8))
         for i, tm in enumerate(teams_shown):
@@ -434,11 +515,17 @@ def report(out):
         k = st.columns(5)
         k[0].metric("Passes completed", f"{me.passes_completed} / {me.passes}")
         m(k[1], "pass_accuracy_pct", "Pass accuracy", "{:.0f}%"); m(k[2], "progressive_passes", "Progressive passes")
-        m(k[3], "avg_pass_m", "Avg pass length (m)"); m(k[4], "progressive_carries", "Progressive carries")
+        m(k[3], "aerial_passes", "Passes in the air"); m(k[4], "long_balls", "Long balls (30 m+)")
+        st.markdown("**🥅 Attacking**")
+        k = st.columns(5)
+        m(k[0], "shots", "Shots"); m(k[1], "shots_outside_box", "Shots outside box"); m(k[2], "xg", "xG")
+        m(k[3], "key_passes", "Key passes"); m(k[4], "crosses", "Crosses")
         st.markdown("**🛡️ Defending**")
         k = st.columns(5)
         m(k[0], "ball_wins", "Balls won"); m(k[1], "tackles_won", "Tackles / duels won")
         m(k[2], "interceptions", "Interceptions"); m(k[3], "pressures", "Pressures"); m(k[4], "ball_losses", "Balls lost")
+        if me.role == "Goalkeeper":
+            k = st.columns(5); m(k[0], "saves", "Saves / claims"); m(k[1], "blocks", "Blocks")
 
         import matplotlib.pyplot as plt
         fig, axs = plt.subplots(1, 2, figsize=(12, 4))
@@ -460,7 +547,8 @@ def report(out):
         others = st.multiselect("Compare with…", [o for o in opts if o != p], max_selections=3)
         if others:
             keys = ["distance_m", "top_speed_kmh", "sprints", "touches", "possession_s", "passes_completed",
-                    "pass_accuracy_pct", "progressive_passes", "carry_m", "dribbles_won", "ball_wins",
+                    "pass_accuracy_pct", "progressive_passes", "aerial_passes", "carry_m", "dribbles_won", "shots",
+                    "xg", "key_passes", "crosses", "ball_wins",
                     "pressures", "ball_losses"]
             cmpp = P.set_index("player").loc[[p, *others], keys].T.rename(index=NICE_COLS)
             st.dataframe(cmpp, use_container_width=True)
@@ -482,7 +570,7 @@ def report(out):
 
     # ---------------- events
     with tab_events:
-        st.write("Every touch, pass, dribble and ball win the system found. **Click a row to watch it.**")
+        st.write("Every touch, pass, shot, dribble and ball win the system found. **Click a row to watch it.**")
         f1, f2, f3 = st.columns(3)
         kinds = [k_ for k_ in EVENT_ICONS if k_ in set(E.event)]
         ev_f = f1.multiselect("Event", kinds, [k_ for k_ in kinds if k_ not in ("Touch", "Pressure")])
@@ -495,7 +583,8 @@ def report(out):
             "Event": ee.event.map(lambda e: f"{EVENT_ICONS.get(e, '')} {e}"), "Team": ee.team,
             "Player": ee.player, "With / against": ee.other.fillna(""),
             "Result": ee.success.map({True: "✅", False: "❌"}).fillna(""),
-            "Length (m)": ee.length_m, "Forward (m)": ee.forward_m})
+            "Type / outcome": ee.pass_type.fillna(ee.outcome).fillna(""),
+            "Length (m)": ee.length_m, "Forward (m)": ee.forward_m, "xG": ee.xg})
         sel = st.dataframe(view, hide_index=True, use_container_width=True, on_select="rerun",
                            selection_mode="single-row", height=300, key="ev_table")
         start = 0
