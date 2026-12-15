@@ -34,7 +34,7 @@ N = len(dets)
 tracker = ByteTrackTracker(lost_track_buffer=int(FPS * 2), frame_rate=FPS,
                            track_activation_threshold=0.4, high_conf_det_threshold=0.4)
 rows, ball_rows, colors, Hs = [], [], {}, []
-ign = np.full((1080, 1920), 255, np.uint8)
+ign = None
 prev_gray, H, prev_pts = None, H0.copy(), None
 for t in range(N):
     ok, frame = cap.read()
@@ -171,7 +171,8 @@ cap = cv2.VideoCapture(a.video)
 mm_w, mm_h, sc = 420, 272, 4.0
 mm_base = np.full((mm_h, mm_w, 3), (68, 125, 58), np.uint8)
 for s in pitch_lines(): cv2.polylines(mm_base, [(s * sc + 0).astype(np.int32)], False, (255, 255, 255), 1)
-vw = cv2.VideoWriter(f"{a.out}/annotated_raw.mp4", cv2.VideoWriter_fourcc(*"mp4v"), FPS, (1920, 1080))
+VW, VH = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+vw = cv2.VideoWriter(f"{a.out}/annotated_raw.mp4", cv2.VideoWriter_fourcc(*"mp4v"), FPS, (VW, VH))
 byf = {f: g for f, g in df.groupby("frame")}; ballf = {r[0]: r for r in ball_rows}
 for t in range(N):
     ok, frame = cap.read()
@@ -187,7 +188,8 @@ for t in range(N):
         _, bx, by, px, py = ballf[t]
         cv2.circle(frame, (int(px), int(py)), 14, (0, 255, 255), 2)
         cv2.circle(mm, (int(bx * sc), int(by * sc)), 3, (0, 255, 255), -1)
-    frame[1080 - mm_h - 20:1080 - 20, 20:20 + mm_w] = mm
+    if VH >= mm_h + 20 and VW >= mm_w + 20:
+        frame[VH - mm_h - 20:VH - 20, 20:20 + mm_w] = mm
     vw.write(frame)
 vw.release()
 os.system(f"ffmpeg -v error -y -i {a.out}/annotated_raw.mp4 -c:v libx264 -crf 26 -preset veryfast -pix_fmt yuv420p "

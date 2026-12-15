@@ -1,7 +1,7 @@
 """Browser app: upload a clip -> click pitch points -> run -> report.
     streamlit run app.py
 """
-import json, os, subprocess, sys, time, uuid
+import fcntl, json, os, shutil, subprocess, sys, time, uuid
 from pathlib import Path
 
 import cv2, numpy as np, pandas as pd, streamlit as st
@@ -11,8 +11,16 @@ from streamlit_image_coordinates import streamlit_image_coordinates
 from pitch import L, W, calibrate, draw_pitch_overlay, pitch_lines, refine_with_lines
 
 HERE = Path(__file__).parent
-JOBS = Path(os.environ.get("SOCCER_JOBS_DIR", HERE / "jobs"))
 SHOW_W = 960  # width the frame is shown at; clicks are scaled back to full resolution
+
+# Public demo mode (set DEMO_MODE=1 in the host's env vars or Streamlit secrets): short clips only,
+# one analysis at a time, uploads deleted after a while.
+DEMO = os.environ.get("DEMO_MODE", "") == "1"
+MAX_SECS = int(os.environ.get("DEMO_MAX_SECONDS", 10)) if DEMO else None
+JOB_TTL_H = float(os.environ.get("DEMO_JOB_TTL_HOURS", 2))
+JOBS = Path(os.environ.get("SOCCER_JOBS_DIR", "/tmp/soccer-jobs" if DEMO else HERE / "jobs"))
+DETECTOR_SIZE = os.environ.get("DETECTOR_SIZE", "medium")   # RF-DETR nano/small/medium/large
+JOBS.mkdir(parents=True, exist_ok=True)
 
 LANDMARKS = {
     "Centre spot": (L / 2, 34),
@@ -44,8 +52,30 @@ st.set_page_config(page_title="Match Tracker", layout="wide")
 st.title("⚽ Match Tracker")
 st.caption("Upload a match clip, mark a few pitch points, and get per-player distance, speed and heatmaps.")
 
+if DEMO:
+    st.info(f"**Public demo.** Clips are cut to the first {MAX_SECS} seconds and run on a small shared CPU, "
+            "so one analysis takes a few minutes and only one runs at a time. Uploaded videos and results are "
+            f"deleted after about {JOB_TTL_H:g} hours. Only upload footage you have the right to share.")
+
 ss = st.session_state
 ss.setdefault("job", None); ss.setdefault("points", []); ss.setdefault("last_click", None)
+
+
+def cleanup_old_jobs():
+    cutoff = time.time() - JOB_TTL_H * 3600
+    for d in JOBS.iterdir():
+        if d.is_dir() and d.stat().st_mtime < cutoff:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def normalise_video(src, dst):
+    """Re-encode the upload to H.264 MP4 (phones often send HEVC .mov that OpenCV can't read),
+    at most 1920 px wide, no audio, and in demo mode only the first MAX_SECS seconds."""
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(src)]
+    if MAX_SECS: cmd += ["-t", str(MAX_SECS)]
+    cmd += ["-vf", "scale='min(1920,iw)':-2", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p", str(dst)]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=600).returncode == 0
 
 
 @st.cache_data
@@ -66,12 +96,21 @@ def pitch_guide():
 
 # ------------------------------------------------------------------ 1. upload
 st.header("1. Upload a clip")
-up = st.file_uploader("Match video (mp4/mov). Start with 30–60 seconds from a wide view.", type=["mp4", "mov", "avi", "mkv"])
+hint = (f"Match video (mp4/mov) from a wide view. Only the first {MAX_SECS} seconds are used." if DEMO else
+        "Match video (mp4/mov). Start with 30–60 seconds from a wide view.")
+up = st.file_uploader(hint, type=["mp4", "mov", "avi", "mkv", "m4v"])
 if up is not None and (ss.job is None or ss.job["name"] != up.name):
+    if DEMO: cleanup_old_jobs()
     jid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     d = JOBS / jid; d.mkdir(parents=True, exist_ok=True)
-    vp = d / ("input" + Path(up.name).suffix.lower())
-    vp.write_bytes(up.getbuffer())
+    raw = d / ("upload" + Path(up.name).suffix.lower())
+    raw.write_bytes(up.getbuffer())
+    vp = d / "input.mp4"
+    with st.spinner("Preparing video…"):
+        ok = normalise_video(raw, vp)
+    raw.unlink(missing_ok=True)
+    if not ok:
+        st.error("Couldn't read that video. Try exporting it as a standard MP4 (H.264)."); st.stop()
     cap = cv2.VideoCapture(str(vp)); ok, f0 = cap.read()
     fps = cap.get(cv2.CAP_PROP_FPS) or 25; n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     if not ok:
@@ -153,8 +192,8 @@ else:
 # ------------------------------------------------------------------ 3. run
 st.header("3. Analyse")
 with st.expander("Options"):
-    secs = st.slider("Seconds to analyse (from the start)", 5, int(max(5, job["frames"] / job["fps"])),
-                     min(30, int(job["frames"] / job["fps"])))
+    clip_s = int(max(5, job["frames"] / job["fps"]))
+    secs = st.slider("Seconds to analyse (from the start)", 5, clip_s, min(MAX_SECS or 30, clip_s))
     overlay = st.text_input("Screen overlays to ignore (score bug / logo), as x1,y1,x2,y2;… in pixels", "")
     st.caption("On a normal CPU, expect ~8 s of processing per second of video. A GPU server is ~20× faster.")
 
@@ -162,12 +201,15 @@ with st.expander("Options"):
 def run_step(cmd, label, total=None, log=None):
     bar = st.progress(0.0, text=label)
     p = subprocess.Popen(cmd, cwd=HERE, stdout=open(log, "w"), stderr=subprocess.STDOUT)
-    while p.poll() is None:
-        time.sleep(2)
-        if total:
-            lines = [l for l in open(log).read().splitlines() if l.split(" ")[0].isdigit()]
-            done = int(lines[-1].split()[0]) if lines else 0
-            bar.progress(min(done / total, 1.0), text=f"{label}: {done}/{total} frames")
+    try:
+        while p.poll() is None:
+            time.sleep(2)
+            if total:
+                lines = [l for l in open(log).read().splitlines() if l.split(" ")[0].isdigit()]
+                done = int(lines[-1].split()[0]) if lines else 0
+                bar.progress(min(done / total, 1.0), text=f"{label}: {done}/{total} frames")
+    except BaseException:          # page closed or rerun: don't leave the job running
+        p.kill(); raise
     bar.progress(1.0, text=f"{label}: done")
     if p.returncode != 0:
         st.error(f"{label} failed. Last lines of the log:"); st.code(open(log).read()[-2000:]); st.stop()
@@ -175,10 +217,21 @@ def run_step(cmd, label, total=None, log=None):
 
 if st.button("▶ Run analysis", type="primary", disabled=not calib_ok):
     nf = int(secs * job["fps"])
-    run_step([sys.executable, "detect.py", job["video"], "--out", str(jd / "detections.json"),
-              "--max-frames", str(nf)], "Detecting players and ball", nf, jd / "detect.log")
-    run_step([sys.executable, "analyze.py", job["video"], str(jd / "detections.json"), str(jd / "calib.json"),
-              "--out", str(jd / "out"), "--overlay", overlay], "Tracking, mapping and stats", None, jd / "analyze.log")
+    lock = open(JOBS / ".run.lock", "w")
+    try:   # one analysis at a time, so parallel visitors don't starve each other of CPU and memory
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        st.warning("Someone else's clip is being analysed right now. Please try again in a few minutes.")
+        st.stop()
+    try:
+        run_step([sys.executable, "detect.py", job["video"], "--out", str(jd / "detections.json"),
+                  "--size", DETECTOR_SIZE, "--max-frames", str(nf)], "Detecting players and ball", nf,
+                 jd / "detect.log")
+        run_step([sys.executable, "analyze.py", job["video"], str(jd / "detections.json"), str(jd / "calib.json"),
+                  "--out", str(jd / "out"), "--overlay", overlay], "Tracking, mapping and stats", None,
+                 jd / "analyze.log")
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN); lock.close()
     st.rerun()
 
 # ------------------------------------------------------------------ 4. report
