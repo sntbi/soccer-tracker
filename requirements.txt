@@ -1,4 +1,4 @@
-ultralytics>=8.3
+rfdetr>=1.13
 torch
 supervision>=0.25
 trackers>=2.0
