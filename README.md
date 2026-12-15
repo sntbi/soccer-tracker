@@ -12,7 +12,29 @@ streamlit run app.py          # opens http://localhost:8501
 ```
 1. Upload a clip. 2. Pick landmarks from the list and click them on the frame (4+, not all on one line).
 3. Check that the red pitch lines sit on the real ones, then press **Run analysis**. 4. Read the report and download CSVs or the video.
-Jobs are stored in `jobs/` (set `SOCCER_JOBS_DIR` to change).
+Jobs are stored in `jobs/` (set `SOCCER_JOBS_DIR` to change). Uploads are converted to H.264 MP4 (≤1920 px wide), so phone videos (HEVC .mov) and 720p clips work.
+
+## Public online demo (free)
+
+The app has a demo mode for hosting it publicly: clips are cut to the first 10 seconds, only one analysis runs
+at a time, and uploads are deleted after 2 hours. It is meant for
+[Streamlit Community Cloud](https://share.streamlit.io), which is free and deploys straight from this repo.
+(Hugging Face no longer hosts Streamlit/Docker apps for free: they need a PRO account, about $9/month.)
+
+1. Sign in at https://share.streamlit.io with GitHub and allow it to read `sntbi/soccer-tracker`.
+2. **Create app** → repository `sntbi/soccer-tracker`, branch `main`, main file `app.py`. Pick a URL.
+3. **Advanced settings** → Python **3.12**, and paste into Secrets:
+   ```toml
+   DEMO_MODE = "1"
+   ```
+4. **Deploy**. The first build takes ~10 min (PyTorch is large). `packages.txt` installs ffmpeg.
+5. The app is private because the repo is private. Make it public under **Share** → "Make this app public".
+   The code stays private; only the app is public.
+
+Demo settings (all optional, also as secrets): `DEMO_MAX_SECONDS` (default 10), `DEMO_JOB_TTL_HOURS` (2),
+`DETECTOR_SIZE` (`medium`; `small` or `nano` are faster but find fewer players and less of the ball).
+Measured on 2 CPU cores: ~0.5 s per frame, so a 10 s clip at 25 fps takes about 3 minutes, and peak memory was 1.8 GB
+(the free tier allows 2.7 GB). Free apps sleep after 12 hours without visitors and take a minute to wake up.
 
 ## Pipeline
 
