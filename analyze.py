@@ -126,47 +126,50 @@ def smooth(g):
     return g
 df = pd.concat([smooth(g) for _, g in df.groupby("track_id")])
 
-stats = df.groupby("track_id").agg(team=("team", "first"), seconds_tracked=("t", lambda s: s.max() - s.min()),
-                                   distance_m=("step", "sum"),
-                                   top_speed_kmh=("speed", lambda s: s.rolling(int(FPS // 2), min_periods=3).mean().max() * 3.6),
-                                   avg_x=("sx", "mean"), avg_y=("sy", "mean")).reset_index()
-stats["distance_per_min_m"] = stats.distance_m / stats.seconds_tracked * 60
-stats = stats.sort_values(["team", "distance_m"], ascending=[True, False]).round(2)
 df.round(3).drop(columns=["step"]).to_csv(f"{a.out}/tracks.csv", index=False)
-stats.to_csv(f"{a.out}/player_stats.csv", index=False)
-pd.DataFrame(ball_rows, columns="frame x y px py".split()).round(3).to_csv(f"{a.out}/ball.csv", index=False)
+ball_df = pd.DataFrame(ball_rows, columns="frame x y px py".split()).round(3)
+ball_df.to_csv(f"{a.out}/ball.csv", index=False)
 np.save(f"{a.out}/homographies.npy", np.array(Hs))
-print(stats.to_string())
+
+# ---------------------------------------------------------------- possession, events and scouting stats
+import scout, viz
+tracks_out = pd.read_csv(f"{a.out}/tracks.csv")
+roster = scout.default_roster(tracks_out)
+R = scout.compute(tracks_out, ball_df, FPS, roster)
+roster.to_csv(f"{a.out}/roster.csv", index=False)
+R["players"].to_csv(f"{a.out}/player_stats.csv", index=False)
+R["events"].to_csv(f"{a.out}/events.csv", index=False)
+R["teams"].to_csv(f"{a.out}/team_stats.csv", index=False)
+R["possession"].to_csv(f"{a.out}/possession.csv", index=False)
+json.dump({"fps": FPS, "attack": R["attack"]}, open(f"{a.out}/meta.json", "w"))
+print(R["teams"].to_string()); print(R["players"].to_string())
 
 # ---------------------------------------------------------------- heatmaps
-import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
-def pitch_ax(ax):
-    ax.add_patch(plt.Rectangle((-3, -3), L + 6, W + 6, color="#3a7d44", zorder=0))
-    for s in pitch_lines(): ax.plot(s[:, 0], s[:, 1], color="white", lw=1, zorder=3)
-def heat(ax, g, title):
-    pitch_ax(ax)
-    hgt, _, _ = np.histogram2d(g.sx, g.sy, bins=[42, 27], range=[[0, L], [0, W]])
-    hgt = cv2.GaussianBlur(hgt.astype(np.float32), (0, 0), 1.5)
-    ax.imshow(np.ma.masked_less(hgt.T, hgt.max() * 0.05), extent=[0, L, W, 0], cmap="hot", alpha=0.75,
-              interpolation="bilinear", zorder=2)
-    for _, tg in g.groupby("track_id"):           # path, broken where the tracker jumped
-        x, y = tg.sx.to_numpy().copy(), tg.sy.to_numpy().copy()
-        jump = tg.speed.isna().to_numpy(); x[jump] = np.nan; y[jump] = np.nan
-        ax.plot(x, y, color="cyan", lw=0.6, alpha=0.7, zorder=4)
-    ax.set_xlim(-3, L + 3); ax.set_ylim(W + 3, -3); ax.set_aspect("equal"); ax.axis("off")
-    ax.set_title(title, fontsize=9)
-for tid, g in df.groupby("track_id"):
-    s = stats[stats.track_id == tid].iloc[0]
+import matplotlib.pyplot as plt
+rt = R["tracks"]
+for tid, g in rt.groupby("track_id"):
+    s = R["players"][R["players"].player == g.player.iloc[0]].iloc[0]
     fig, ax = plt.subplots(figsize=(6, 4))
-    heat(ax, g, f"#{tid} {s.team}  {s.distance_m:.0f} m in {s.seconds_tracked:.0f}s, top {s.top_speed_kmh:.1f} km/h")
+    viz.heatmap(ax, g, f"{s.player} {s.team}  {s.distance_m:.0f} m in {s.seconds_seen:.0f}s, top {s.top_speed_kmh:.1f} km/h")
     fig.savefig(f"{a.out}/heatmaps/player_{tid}.png", dpi=110, bbox_inches="tight"); plt.close(fig)
 fig, axs = plt.subplots(1, 2, figsize=(12, 4))
-for ax, tm in zip(axs, ["Team A", "Team B"]):
-    heat(ax, df[df.team == tm], f"{tm} – all players")
+for ax, tm in zip(axs, scout.TEAMS):
+    viz.heatmap(ax, rt[rt.team == tm], f"{tm}: all players")
 fig.savefig(f"{a.out}/heatmaps/teams.png", dpi=110, bbox_inches="tight"); plt.close(fig)
 
 # ---------------------------------------------------------------- annotated video with minimap
-TEAMC = {"Team A": (255, 255, 255), "Team B": (60, 255, 120), "Other (ref/GK?)": (0, 165, 255), "Unknown": (128, 128, 128)}
+def bgr(hexc): return tuple(int(hexc[i:i + 2], 16) for i in (5, 3, 1))
+TEAMC = {k: bgr(v) for k, v in viz.TEAM_COLORS.items()}
+OTHERC = (0, 215, 255)
+team_of = dict(zip(roster.track_id, roster.team))
+os.makedirs(f"{a.out}/crops", exist_ok=True)
+# one photo per track for the app's "who is who" list: the frame where the player looks biggest
+h_ = df.by2 - df.by1
+crop_at = df.loc[h_.groupby(df.track_id).idxmax(), ["frame", "track_id", "bx1", "by1", "bx2", "by2"]]
+crops = {f: g for f, g in crop_at.groupby("frame")}
+pos_ = R["possession"]; carrier = dict(zip(pos_.frame, pos_.player)); poss_team = pos_.team.tolist()
+pl_of = dict(zip(rt.track_id, rt.player))
+cum = {t: 0 for t in scout.TEAMS}
 cap = cv2.VideoCapture(a.video)
 mm_w, mm_h, sc = 420, 272, 4.0
 mm_base = np.full((mm_h, mm_w, 3), (68, 125, 58), np.uint8)
@@ -177,10 +180,19 @@ byf = {f: g for f, g in df.groupby("frame")}; ballf = {r[0]: r for r in ball_row
 for t in range(N):
     ok, frame = cap.read()
     if not ok: break
+    for r in crops.get(t, pd.DataFrame()).itertuples():
+        x1, y1, x2, y2 = int(r.bx1), int(r.by1), int(r.bx2), int(r.by2)
+        pad = int((y2 - y1) * .15)
+        cv2.imwrite(f"{a.out}/crops/{r.track_id}.jpg",
+                    frame[max(0, y1 - pad):y2 + pad, max(0, x1 - pad):x2 + pad])
     draw_pitch_overlay(frame, Hs[t], (0, 0, 255))
     mm = mm_base.copy()
     for r in byf.get(t, pd.DataFrame()).itertuples():
-        c = TEAMC[r.team]
+        c = TEAMC.get(team_of.get(r.track_id), OTHERC)
+        if t < len(poss_team) and carrier.get(t) is not None and carrier.get(t) == pl_of.get(r.track_id):
+            cx = int((r.bx1 + r.bx2) / 2)   # ball carrier: triangle over the head
+            cv2.fillPoly(frame, [np.array([[cx - 10, int(r.by1) - 28], [cx + 10, int(r.by1) - 28], [cx, int(r.by1) - 12]])],
+                         (0, 255, 255))
         cv2.ellipse(frame, (int((r.bx1 + r.bx2) / 2), int(r.by2)), (int((r.bx2 - r.bx1) * .6), 8), 0, -45, 225, c, 2)
         cv2.putText(frame, str(r.track_id), (int(r.bx1), int(r.by1) - 4), 0, .6, c, 2)
         cv2.circle(mm, (int(r.sx * sc), int(r.sy * sc)), 5, c, -1)
@@ -188,6 +200,17 @@ for t in range(N):
         _, bx, by, px, py = ballf[t]
         cv2.circle(frame, (int(px), int(py)), 14, (0, 255, 255), 2)
         cv2.circle(mm, (int(bx * sc), int(by * sc)), 3, (0, 255, 255), -1)
+    pt = poss_team[t] if t < len(poss_team) else None
+    if pt in cum: cum[pt] += 1
+    tot = sum(cum.values())
+    if tot:   # live possession bar, top-left
+        bw, bx0, by0 = 360, 20, 20
+        wa = int(bw * cum["Team A"] / tot)
+        cv2.rectangle(frame, (bx0 - 6, by0 - 6), (bx0 + bw + 6, by0 + 52), (30, 30, 30), -1)
+        cv2.rectangle(frame, (bx0, by0 + 24), (bx0 + wa, by0 + 44), TEAMC["Team A"], -1)
+        cv2.rectangle(frame, (bx0 + wa, by0 + 24), (bx0 + bw, by0 + 44), TEAMC["Team B"], -1)
+        cv2.putText(frame, f"Possession  A {100 * cum['Team A'] / tot:.0f}%  -  B {100 * cum['Team B'] / tot:.0f}%",
+                    (bx0, by0 + 16), 0, .55, (255, 255, 255), 1, cv2.LINE_AA)
     if VH >= mm_h + 20 and VW >= mm_w + 20:
         frame[VH - mm_h - 20:VH - 20, 20:20 + mm_w] = mm
     vw.write(frame)

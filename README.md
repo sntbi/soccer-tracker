@@ -11,7 +11,17 @@ pip install -r requirements.txt
 streamlit run app.py          # opens http://localhost:8501
 ```
 1. Upload a clip. 2. Pick landmarks from the list and click them on the frame (4+, not all on one line).
-3. Check that the red pitch lines sit on the real ones, then press **Run analysis**. 4. Read the report and download CSVs or the video.
+3. Check that the red pitch lines sit on the real ones, then press **Run analysis**. 4. Read the report:
+   - **Possession bar** and possession-over-time chart for both teams.
+   - **📊 Match**: team comparison (passes, pass %, progressive passes, dribbles, balls won/lost, pressures,
+     distance), standout players, team heatmaps and pass networks.
+   - **🔎 Scout a player**: photo, physical / on-the-ball / passing / defending numbers (hover for the percentile
+     in this clip), heatmap, action map, auto-written scout notes, a downloadable **scout card PNG**, and a
+     side-by-side comparison with up to 3 other players.
+   - **📋 All players**: sortable table with every stat, plus a glossary.
+   - **⏱️ Events**: every pass, carry, dribble, tackle, interception and pressure; click one to play it in the video.
+   - **✏️ Who is who?**: name players, give two tracker IDs the same name to merge them, set goalkeepers' teams,
+     hide referees, rename the teams and fix the attacking direction. Everything recalculates instantly.
 Jobs are stored in `jobs/` (set `SOCCER_JOBS_DIR` to change). Uploads are converted to H.264 MP4 (≤1920 px wide), so phone videos (HEVC .mov) and 720p clips work.
 
 ## Public online demo (free)
@@ -53,7 +63,25 @@ python analyze.py clip.mp4 detections.json calib.json --out out/ \
 ```
 
 Outputs in `out/`: `tracks.csv` (frame, track_id, team, raw and smoothed x/y in metres, speed),
-`player_stats.csv`, `ball.csv`, `heatmaps/player_<id>.png`, `heatmaps/teams.png`, `annotated.mp4`.
+`player_stats.csv` (physical + possession + passing + dribbling + defending per player), `events.csv`,
+`team_stats.csv`, `possession.csv` (who had the ball each frame), `roster.csv`, `ball.csv`,
+`heatmaps/player_<id>.png`, `heatmaps/teams.png`, `crops/<id>.jpg` (one photo per track), and `annotated.mp4`
+(team rings, a triangle over the ball carrier, a live possession bar and a minimap).
+
+### Possession and events (`scout.py`)
+
+Runs on `tracks.csv` + `ball.csv` in well under a second, so the app recomputes it whenever players are renamed or merged.
+- **Control**: the ball is within 0.75 body-heights of a player's feet in the image (or inside a keeper's box), with
+  a 5-frame majority vote. Ball gaps up to 0.4 s are interpolated.
+- **Possession**: a team keeps it from its first touch until the other team touches the ball; more than 3 s without
+  seeing the ball counts as no possession.
+- **Pass** = next touch by a teammate (within 3 s); to an opponent = lost pass + interception. A quick change of
+  control between players within 3 m = lost the ball + tackle / duel won.
+- **Carry** ≥ 3 m with the ball; **progressive** = ≥ 10 m toward the opponent goal; **dribble** = an opponent within 2 m
+  during a carry, won if the ball isn't lost within 1 s; **pressure** = within 3 m of the opposing ball carrier for 3+ frames.
+- **Sprint** = above 25 km/h for 1 s; **high-speed running** = metres above 19.8 km/h.
+- Goalkeepers are guessed from the third colour cluster (tracks that stay near a goal); referees are left out.
+- Attacking direction is guessed from where each team stands, and can be flipped in the app.
 
 ## Guesses built in (marked `GUESS` in code)
 
@@ -61,6 +89,8 @@ Outputs in `out/`: `tracks.csv` (frame, track_id, team, raw and smoothed x/y in 
 - Ball position assumes the ball is on the ground. Lofted balls project to the wrong spot.
 - The two biggest colour clusters are the two teams. The third cluster is "Other" (referees, linesmen, keepers).
 - Speeds above 11 m/s are treated as tracker glitches and excluded from distance.
+- Possession and event thresholds in `scout.py` were tuned on one broadcast clip. Balls in the air aren't seen,
+  so long passes and shots are often missed, and short clips undercount passes. Shots aren't detected yet.
 
 ## Licensing of the detector
 
