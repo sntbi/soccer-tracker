@@ -4,6 +4,16 @@ Takes a short match clip and outputs, per player: position on the pitch over tim
 distance covered, top speed, and a heatmap, plus an annotated video with a live minimap.
 Runs on CPU only, with no GPU and no custom training.
 
+## Easiest way: the browser app
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py          # opens http://localhost:8501
+```
+1. Upload a clip. 2. Pick landmarks from the list and click them on the frame (4+, not all on one line).
+3. Check that the red pitch lines sit on the real ones, then press **Run analysis**. 4. Read the report and download CSVs or the video.
+Jobs are stored in `jobs/` (set `SOCCER_JOBS_DIR` to change).
+
 ## Pipeline
 
 | Stage | File | What it does |

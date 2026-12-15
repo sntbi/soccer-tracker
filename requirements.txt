@@ -7,3 +7,6 @@ scikit-learn
 scipy
 pandas
 matplotlib
+streamlit>=1.40
+streamlit-image-coordinates
+pillow
