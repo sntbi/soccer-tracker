@@ -156,7 +156,7 @@ with st.expander("Options"):
     secs = st.slider("Seconds to analyse (from the start)", 5, int(max(5, job["frames"] / job["fps"])),
                      min(30, int(job["frames"] / job["fps"])))
     overlay = st.text_input("Screen overlays to ignore (score bug / logo), as x1,y1,x2,y2;… in pixels", "")
-    st.caption("On a normal CPU, expect ~15 s of processing per second of video. A GPU server is ~20× faster.")
+    st.caption("On a normal CPU, expect ~8 s of processing per second of video. A GPU server is ~20× faster.")
 
 
 def run_step(cmd, label, total=None, log=None):
